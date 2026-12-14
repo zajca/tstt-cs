@@ -99,12 +99,33 @@ def build_notebook_01() -> dict:
             """
 #@title 1. Nastavení projektu a připojení Google Drive
 import os
+import subprocess
+import sys
 from pathlib import Path
 from google.colab import drive
 
 MODE = "pilot" #@param ["pilot", "full"]
 MODEL_VARIANT = "parakeet-tdt_ctc-110m" #@param ["parakeet-tdt_ctc-110m", "stt_en_conformer_ctc_small"]
 DRIVE_PROJECT_DIR = "/content/drive/MyDrive/tstt-cs" #@param {type:"string"}
+
+def run_checked(cmd: list[str]) -> None:
+    \"\"\"Spustí podproces s živým streamováním výstupu do buňky a zastaví notebook při chybě.\"\"\"
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"Příkaz selhal (exit code {rc}): {' '.join(cmd)}")
 
 # Automatické načtení volitelného HF_TOKEN z Colab Secrets (klíček v levém panelu), pokud existuje
 try:
@@ -136,9 +157,11 @@ print(f"Interpunkce & velká p.: {KEEP_PNC}")
             """
 #@title 2. Instalace závislostí (na CPU zdarma)
 !apt-get update -qq && apt-get install -y -qq sox libsndfile1 ffmpeg build-essential git
-!pip install -q --upgrade pip
-!pip install -q datasets soundfile librosa sentencepiece pyyaml "nemo_toolkit[asr]"
-!pip install -q torchcodec || true
+run_checked([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "pip", "Cython", "setuptools", "wheel"])
+run_checked([
+    sys.executable, "-m", "pip", "install", "-q",
+    "datasets", "soundfile", "librosa", "scipy", "sentencepiece", "pyyaml", "nemo_toolkit[asr]",
+])
 print("[OK] Všechny balíčky nainstalovány.")
 """
         ),
@@ -153,21 +176,26 @@ print("[OK] Všechny balíčky nainstalovány.")
         code_cell(
             """
 #@title 3. Streaming českých datasetů a zabalení do FLAC `.tar` shardů na Google Drive
-pnc_flag = "--keep-pnc" if KEEP_PNC else ""
-!python3 /content/scripts/prepare_cs_data.py \
-    --output-dir "{DATA_DIR}" \
-    --mode "{MODE}" \
-    {pnc_flag}
+cmd_prep = [
+    sys.executable, "/content/scripts/prepare_cs_data.py",
+    "--output-dir", DATA_DIR,
+    "--mode", MODE,
+]
+if KEEP_PNC:
+    cmd_prep.append("--keep-pnc")
+run_checked(cmd_prep)
 """
         ),
         code_cell(
             """
 #@title 4. Trénink českého BPE slovníku, vytvoření `init_cs.nemo` a C99 `tstt` Smoke Test
-!python3 /content/scripts/init_and_smoke_test.py \
-    --data-dir "{DATA_DIR}" \
-    --work-dir "{WORK_DIR}" \
-    --model-variant "{MODEL_VARIANT}" \
-    --tstt-dir "/content/tstt"
+run_checked([
+    sys.executable, "/content/scripts/init_and_smoke_test.py",
+    "--data-dir", DATA_DIR,
+    "--work-dir", WORK_DIR,
+    "--model-variant", MODEL_VARIANT,
+    "--tstt-dir", "/content/tstt",
+])
 
 print("\\n==================================================================")
 print("HOTOVO! Vše je uloženo na tvém Google Drive a kompatibilita s tstt je ověřena.")
@@ -203,6 +231,9 @@ Skript každých **30 minut** ukládá `last.ckpt` přímo na tvůj Google Drive
         code_cell(
             """
 #@title 1. Nastavení běhu (stejné parametry jako v Notebooku 01) + připojení Google Drive
+import os
+import subprocess
+import sys
 from pathlib import Path
 from google.colab import drive
 
@@ -212,6 +243,25 @@ DRIVE_PROJECT_DIR = "/content/drive/MyDrive/tstt-cs" #@param {type:"string"}
 MAX_STEPS_OVERRIDE = 0 #@param {type:"integer"}
 CHECKPOINT_EVERY_MINUTES = 30 #@param {type:"integer"}
 EXPORT_ONLY = False #@param {type:"boolean"}
+
+def run_checked(cmd: list[str]) -> None:
+    \"\"\"Spustí podproces s živým streamováním výstupu do buňky a zastaví notebook při chybě.\"\"\"
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"Příkaz selhal (exit code {rc}): {' '.join(cmd)}")
 
 drive.mount("/content/drive")
 !nvidia-smi
@@ -233,8 +283,12 @@ print(f"[OK] Pracovní složka a checkpointy: {WORK_DIR}")
             """
 #@title 2. Instalace NeMo + CUDA kernelů pro TDT/RNN-T
 !apt-get update -qq && apt-get install -y -qq sox libsndfile1 ffmpeg build-essential git
-!pip install -q --upgrade pip
-!pip install -q "cuda-python>=12.3" numba numba-cuda soundfile librosa sentencepiece pyyaml "nemo_toolkit[asr]"
+run_checked([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "pip", "Cython", "setuptools", "wheel"])
+run_checked([
+    sys.executable, "-m", "pip", "install", "-q",
+    "cuda-python>=12.3", "numba", "numba-cuda",
+    "soundfile", "librosa", "scipy", "sentencepiece", "pyyaml", "nemo_toolkit[asr]",
+])
 print("[OK] Prostředí připraveno (trénink běží v čistém podprocesu, není nutný ruční restart session).")
 """
         ),
@@ -245,16 +299,19 @@ print("[OK] Prostředí připraveno (trénink běží v čistém podprocesu, nen
         code_cell(
             """
 #@title 3. Spustit dvoufázový fine-tuning + export do `.q8.tstt` + český C99 benchmark
-export_flag = "--export-only" if EXPORT_ONLY else ""
-!python3 /content/scripts/train_and_export.py \
-    --data-dir "{DATA_DIR}" \
-    --work-dir "{WORK_DIR}" \
-    --local-cache-dir "/content/local_data" \
-    --model-variant "{MODEL_VARIANT}" \
-    --max-steps {MAX_STEPS_OVERRIDE} \
-    --checkpoint-minutes {CHECKPOINT_EVERY_MINUTES} \
-    --tstt-dir "/content/tstt" \
-    {export_flag}
+cmd_train = [
+    sys.executable, "/content/scripts/train_and_export.py",
+    "--data-dir", DATA_DIR,
+    "--work-dir", WORK_DIR,
+    "--local-cache-dir", "/content/local_data",
+    "--model-variant", MODEL_VARIANT,
+    "--max-steps", str(MAX_STEPS_OVERRIDE),
+    "--checkpoint-minutes", str(CHECKPOINT_EVERY_MINUTES),
+    "--tstt-dir", "/content/tstt",
+]
+if EXPORT_ONLY:
+    cmd_train.append("--export-only")
+run_checked(cmd_train)
 """
         ),
         code_cell(

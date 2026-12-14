@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 import random
 import re
@@ -244,6 +245,87 @@ def write_flat_split(
     return count, hours
 
 
+def resample_1d_to_16k(waveform: np.ndarray, orig_sr: int) -> np.ndarray:
+    """Kvalitní polyfázový anti-aliased resampling na 16 kHz (s fallbackem na lineární interpolaci)."""
+    if orig_sr == 16000 or waveform.size == 0:
+        return waveform.astype(np.float32, copy=False)
+    try:
+        from scipy.signal import resample_poly
+
+        g = math.gcd(16000, int(orig_sr))
+        up = 16000 // g
+        down = int(orig_sr) // g
+        return resample_poly(waveform, up, down).astype(np.float32)
+    except Exception:
+        new_len = max(1, int(round(waveform.shape[0] * 16000.0 / float(orig_sr))))
+        old_idx = np.linspace(0.0, 1.0, num=waveform.shape[0], endpoint=False)
+        new_idx = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
+        return np.interp(new_idx, old_idx, waveform).astype(np.float32)
+
+
+def _to_mono_1d(arr: np.ndarray) -> np.ndarray:
+    arr = np.asarray(arr, dtype=np.float32)
+    if arr.ndim == 1:
+        return arr
+    if arr.ndim == 2:
+        # soundfile vrací (frames, channels), torchcodec/torchaudio (channels, frames)
+        if arr.shape[0] <= 8 and arr.shape[0] < arr.shape[1]:
+            return arr.mean(axis=0, dtype=np.float32)
+        return arr.mean(axis=-1, dtype=np.float32)
+    return arr.reshape(-1).astype(np.float32)
+
+
+def decode_audio_to_16k_mono(audio_obj) -> Optional[np.ndarray]:
+    """
+    Univerzální dekodér pro Hugging Face `datasets` v2 / v3 / v4:
+    1) `Audio(decode=False)` -> dict `{"bytes": ..., "path": ...}` (nejrychlejší, obchází torchcodec)
+    2) `datasets` v4 `torchcodec.decoders.AudioDecoder` (má `.get_all_samples()`, není subscriptable!)
+    3) Klasický dict `{"array": ..., "sampling_rate": ...}`
+    """
+    if audio_obj is None:
+        return None
+
+    # Případ A: datasets v4 torchcodec AudioDecoder (nelze na něj volat `"array" in audio_obj`!)
+    if hasattr(audio_obj, "get_all_samples"):
+        samples = audio_obj.get_all_samples()
+        raw_data = samples.data
+        if hasattr(raw_data, "detach"):
+            raw_data = raw_data.detach().cpu().float().numpy()
+        sr = int(getattr(samples, "sample_rate", 16000))
+        return resample_1d_to_16k(_to_mono_1d(raw_data), sr)
+
+    # Případ B: klasický slovník z Audio(decode=False) nebo staršího Audio(sampling_rate=16000)
+    if isinstance(audio_obj, dict):
+        if audio_obj.get("array") is not None:
+            sr = int(audio_obj.get("sampling_rate") or 16000)
+            return resample_1d_to_16k(_to_mono_1d(audio_obj["array"]), sr)
+
+        raw_bytes = audio_obj.get("bytes")
+        raw_path = audio_obj.get("path")
+
+        if raw_bytes:
+            try:
+                data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
+                return resample_1d_to_16k(_to_mono_1d(data), int(sr))
+            except Exception:
+                import librosa
+
+                data, _ = librosa.load(io.BytesIO(raw_bytes), sr=16000, mono=True)
+                return np.asarray(data, dtype=np.float32)
+
+        if raw_path and os.path.exists(raw_path):
+            try:
+                data, sr = sf.read(raw_path, dtype="float32", always_2d=False)
+                return resample_1d_to_16k(_to_mono_1d(data), int(sr))
+            except Exception:
+                import librosa
+
+                data, _ = librosa.load(raw_path, sr=16000, mono=True)
+                return np.asarray(data, dtype=np.float32)
+
+    return None
+
+
 def safe_iter_hf_dataset(
     repo_candidates: List[Tuple[str, Optional[str], Optional[str]]],
     split: str,
@@ -253,7 +335,7 @@ def safe_iter_hf_dataset(
 ) -> Iterator[Tuple[np.ndarray, str]]:
     """
     Odolný streaming iterátor přes Hugging Face audio dataset.
-    Zkouší kandidátní repozitáře (včetně případného refs/convert/parquet fallbacku)
+    Používá `Audio(decode=False)` (takže v datasets v4 na Pythonu 3.13 nenaráží na torchcodec AudioDecoder)
     a přeskakuje jednotlivé poškozené audio soubory bez pádu celého běhu.
     """
     from datasets import Audio, load_dataset
@@ -271,7 +353,11 @@ def safe_iter_hf_dataset(
                 ds = load_dataset(repo_id, subset, **kwargs)
             else:
                 ds = load_dataset(repo_id, **kwargs)
-            ds = ds.cast_column("audio", Audio(sampling_rate=16000))
+            # decode=False vrátí surové MP3/FLAC/WAV bajty přímo z Parquetu bez torchcodec wrapperu
+            try:
+                ds = ds.cast_column("audio", Audio(decode=False))
+            except Exception:
+                ds = ds.cast_column("audio", Audio(sampling_rate=16000))
             chosen_repo = f"{repo_id} ({subset or 'default'}, split={split})"
             print(f"[OK] Připojen stream: {chosen_repo}")
             break
@@ -288,6 +374,21 @@ def safe_iter_hf_dataset(
     while True:
         try:
             row = next(it)
+            if filter_fn is not None and not filter_fn(row):
+                continue
+
+            text_val = ""
+            for col in text_columns:
+                val = row.get(col)
+                if isinstance(val, str) and val.strip():
+                    text_val = val
+                    break
+            if not text_val:
+                continue
+
+            arr = decode_audio_to_16k_mono(row.get("audio"))
+            if arr is None or arr.size == 0:
+                continue
             consecutive_errors = 0
         except StopIteration:
             break
@@ -300,23 +401,6 @@ def safe_iter_hf_dataset(
                 break
             continue
 
-        if filter_fn is not None and not filter_fn(row):
-            continue
-
-        audio_obj = row.get("audio")
-        if not audio_obj or "array" not in audio_obj:
-            continue
-
-        text_val = ""
-        for col in text_columns:
-            val = row.get(col)
-            if isinstance(val, str) and val.strip():
-                text_val = val
-                break
-        if not text_val:
-            continue
-
-        arr = np.asarray(audio_obj["array"], dtype=np.float32)
         yield arr, text_val
 
 

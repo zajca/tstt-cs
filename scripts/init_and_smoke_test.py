@@ -13,6 +13,7 @@ import argparse
 import copy
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import wave
@@ -282,7 +283,7 @@ def run_tstt_smoke_test(
             tf.extractall(tmp_extract)
 
         cmd = [
-            "python3",
+            sys.executable,
             str(tstt_repo_dir / "tools" / "convert.py"),
             tmp_extract,
             str(out_tstt_path),
