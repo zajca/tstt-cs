@@ -160,6 +160,7 @@ print(f"Interpunkce & velká p.: {KEEP_PNC}")
 run_checked([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "pip", "Cython", "setuptools", "wheel"])
 run_checked([
     sys.executable, "-m", "pip", "install", "-q",
+    "pytorch-lightning>=2.4.0,<2.6.0",
     "datasets", "soundfile", "librosa", "scipy", "sentencepiece", "pyyaml", "nemo_toolkit[asr]",
 ])
 print("[OK] Všechny balíčky nainstalovány.")
@@ -286,6 +287,7 @@ print(f"[OK] Pracovní složka a checkpointy: {WORK_DIR}")
 run_checked([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "pip", "Cython", "setuptools", "wheel"])
 run_checked([
     sys.executable, "-m", "pip", "install", "-q",
+    "pytorch-lightning>=2.4.0,<2.6.0",
     "cuda-python>=12.3", "numba", "numba-cuda",
     "soundfile", "librosa", "scipy", "sentencepiece", "pyyaml", "nemo_toolkit[asr]",
 ])

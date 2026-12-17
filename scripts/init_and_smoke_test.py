@@ -64,9 +64,10 @@ def train_czech_bpe_tokenizer(
     """
     tokenizer_dir.mkdir(parents=True, exist_ok=True)
     tok_model = tokenizer_dir / "tokenizer.model"
+    tok_vocab = tokenizer_dir / "tokenizer.vocab"
     vocab_txt = tokenizer_dir / "vocab.txt"
 
-    if tok_model.exists() and vocab_txt.exists():
+    if tok_model.exists() and (tok_vocab.exists() or vocab_txt.exists()):
         print(f"[INFO] Český tokenizer už existuje v {tokenizer_dir}, přeskakuji přetrénování.")
         return tokenizer_dir
 
@@ -143,8 +144,20 @@ def build_initial_czech_nemo(
     (včetně TDT `tdt_durations` a `num_extra_outputs`), vymění tokenizer za český
     o identické velikosti slovníku a přenese váhy `preprocessor` + `encoder`.
     """
-    import nemo.collections.asr as nemo_asr
     import torch
+
+    # Kompatibilita s PyTorch 2.16+ (odstraněný torch.jit.script) a pytorch-lightning 2.6+ (odstraněný NeptuneLogger)
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn=None, *a, **kw: (fn if fn is not None else (lambda f: f))
+    try:
+        import pytorch_lightning.loggers as _pll
+
+        if not hasattr(_pll, "NeptuneLogger"):
+            _pll.NeptuneLogger = object
+    except Exception:
+        pass
+
+    import nemo.collections.asr as nemo_asr
     from omegaconf import open_dict
 
     preset = MODEL_PRESETS[model_variant]

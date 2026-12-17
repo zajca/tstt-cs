@@ -382,8 +382,20 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    import nemo.collections.asr as nemo_asr
     import torch
+
+    # Kompatibilita s PyTorch 2.16+ (odstraněný torch.jit.script) a pytorch-lightning 2.6+ (odstraněný NeptuneLogger)
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn=None, *a, **kw: (fn if fn is not None else (lambda f: f))
+    try:
+        import pytorch_lightning.loggers as _pll
+
+        if not hasattr(_pll, "NeptuneLogger"):
+            _pll.NeptuneLogger = object
+    except Exception:
+        pass
+
+    import nemo.collections.asr as nemo_asr
 
     preset = MODEL_PRESETS[args.model_variant]
     init_nemo_path = args.work_dir / f"init_cs_{args.model_variant}.nemo"
