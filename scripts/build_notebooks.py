@@ -318,24 +318,35 @@ run_checked(cmd_train)
         ),
         code_cell(
             """
-#@title 4. (Volitelné) Živý test na vlastním mikrofonu přímo v prohlížeči 🎙️
-# Po natrénování si můžeš rovnou v Colabu nahrát 6 sekund češtiny z mikrofonu a přepsat ji C99 binárkou `tstt`!
+#@title 4. (Volitelné) Živý test na vlastním mikrofonu nebo nahraném souboru 🎙️
+# Poznámka: Prohlížeče vyžadují přímé kliknutí na tlačítko uvnitř buňky pro povolení mikrofonu
+# (při automatickém "Run all" bez kliknutí prohlížeč vyhodí NotAllowedError).
 import base64
 import subprocess
 from pathlib import Path
 from IPython.display import Javascript, display
-from google.colab import output
+from google.colab import files, output
 
 RECORD_SECONDS = 6 #@param {type:"integer"}
 
-JS_RECORDER = \"\"\"
-async function recordAudio(seconds) {
-  const div = document.createElement('div');
+JS_BUTTON_RECORDER = \"\"\"
+async function recordWithClick(seconds) {
+  const wrap = document.createElement('div');
+  wrap.style.margin = '8px 0';
+  const btn = document.createElement('button');
+  btn.textContent = '🎙️ Klikni sem pro nahrávání z mikrofonu (' + seconds + ' s)';
+  btn.style.padding = '10px 16px';
+  btn.style.fontSize = '15px';
+  btn.style.cursor = 'pointer';
   const status = document.createElement('p');
   status.style.fontWeight = 'bold';
-  status.textContent = '🎙️ Nahrávám češtinu z mikrofonu (' + seconds + ' s)... Mluv teď!';
-  div.appendChild(status);
-  document.body.appendChild(div);
+  wrap.appendChild(btn);
+  wrap.appendChild(status);
+  document.body.appendChild(wrap);
+
+  await new Promise(resolve => { btn.onclick = resolve; });
+  btn.disabled = true;
+  status.textContent = '🔴 Nahrávám (' + seconds + ' s)... Mluv teď česky!';
 
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   const recorder = new MediaRecorder(stream);
@@ -345,7 +356,7 @@ async function recordAudio(seconds) {
 
   await new Promise(resolve => setTimeout(resolve, seconds * 1000));
   recorder.stop();
-  await new Promise(resolve => recorder.onstop = resolve);
+  await new Promise(resolve => { recorder.onstop = resolve; });
   stream.getTracks().forEach(t => t.stop());
   status.textContent = '✅ Nahrávání dokončeno, přepisuji v C99 enginu tstt...';
 
@@ -362,24 +373,37 @@ tstt_name = "parakeet-cs-110m.q8.tstt" if MODEL_VARIANT == "parakeet-tdt_ctc-110
 tstt_model_path = Path(WORK_DIR) / tstt_name
 assert tstt_model_path.exists(), f"Model {tstt_model_path} zatím neexistuje."
 
-display(Javascript(JS_RECORDER))
-b64_audio = output.eval_js(f"recordAudio({RECORD_SECONDS})")
-Path("/tmp/mic_raw.webm").write_bytes(base64.b64decode(b64_audio))
-subprocess.run(
-    ["ffmpeg", "-y", "-loglevel", "error", "-i", "/tmp/mic_raw.webm", "-ar", "16000", "-ac", "1", "/tmp/mic_cs.wav"],
-    check=True,
-)
-res = subprocess.run(
-    ["/content/tstt/build/tstt", "-m", str(tstt_model_path), "-t", "4", "/tmp/mic_cs.wav"],
-    capture_output=True,
-    text=True,
-)
-print("\\n📝 Přepis z C99 enginu tstt:")
-print("--------------------------------------------------")
-print(res.stdout.strip())
-print("--------------------------------------------------")
-if res.stderr.strip():
-    print("Rychlost / engine info:", res.stderr.strip())
+raw_audio_path = None
+try:
+    display(Javascript(JS_BUTTON_RECORDER))
+    b64_audio = output.eval_js(f"recordWithClick({RECORD_SECONDS})")
+    raw_audio_path = Path("/tmp/mic_raw.webm")
+    raw_audio_path.write_bytes(base64.b64decode(b64_audio))
+except Exception as exc:
+    print(f"[INFO] Mikrofon v prohlížeči nebyl povolen ({exc}).")
+    print("Můžeš místo toho nahrát libovolný audio soubor (.wav, .mp3, .m4a, .ogg) z disku:")
+    uploaded = files.upload()
+    if uploaded:
+        fname, data = next(iter(uploaded.items()))
+        raw_audio_path = Path("/tmp") / fname
+        raw_audio_path.write_bytes(data)
+
+if raw_audio_path is not None:
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_audio_path), "-ar", "16000", "-ac", "1", "/tmp/mic_cs.wav"],
+        check=True,
+    )
+    res = subprocess.run(
+        ["/content/tstt/build/tstt", "-m", str(tstt_model_path), "-t", "4", "/tmp/mic_cs.wav"],
+        capture_output=True,
+        text=True,
+    )
+    print("\\n📝 Přepis z C99 enginu tstt:")
+    print("--------------------------------------------------")
+    print(res.stdout.strip())
+    print("--------------------------------------------------")
+    if res.stderr.strip():
+        print("Rychlost / engine info:", res.stderr.strip())
 """
         ),
         code_cell(
