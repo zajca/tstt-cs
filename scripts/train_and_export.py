@@ -12,19 +12,23 @@ Klíčové vlastnosti pro Google Colab (Google AI Pro - 200 CCU):
 4. Fáze 2 (Plný end-to-end fine-tuning): rozmrazený celý model, CosineAnnealing LR, SpecAugment,
    ukládání `last.ckpt` každých 30 minut přímo na Google Drive + automatický resume po výpadku Colabu.
 5. Po dokončení (nebo při přepnutí `--export-only`) vyexportuje `.nemo`, zkompiluje C99 `tstt`,
-   vytvoří finální `.q8.tstt` na Google Drive a vypíše ukázkové české přepisy přímo z C99 binárky `tstt`.
+   vytvoří finální `.q8.tstt` na Google Drive a na celé testovací sadě změří WER int8 modelu
+   i jeho float32 předlohy přímo v C99 binárce `tstt`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import wave
 from datetime import timedelta
 from pathlib import Path
@@ -33,6 +37,12 @@ from typing import Dict, List, Tuple
 import numpy as np
 import soundfile as sf
 
+
+# Passes over the training data in Stage 2 when --max-steps is 0. The small pilot set needs more passes
+# for the freshly initialised Czech decoder to converge.
+STAGE2_EPOCHS = {"pilot": 24, "full": 15}
+# Optimizer-step batch (micro-batch x gradient accumulation) every GPU profile is tuned to.
+TARGET_EFFECTIVE_BATCH = 128
 
 MODEL_PRESETS = {
     "parakeet-tdt_ctc-110m": {
@@ -143,8 +153,7 @@ def detect_gpu_profile(is_tdt: bool, override_batch_size: int = 0) -> Dict[str, 
     if override_batch_size > 0:
         bs = override_batch_size
 
-    target_effective_bs = 128
-    accum = max(1, round(target_effective_bs / bs))
+    accum = max(1, round(TARGET_EFFECTIVE_BATCH / bs))
 
     try:
         torch.set_float32_matmul_precision("high")
@@ -222,6 +231,22 @@ def configure_model_dataloaders_and_optim(
     asr_model.setup_optimization(asr_model.cfg.optim)
 
 
+def auto_stage2_steps(total_train_samples: int, epochs: int, effective_batch: int) -> int:
+    """Optimizer steps needed for `epochs` passes over the training set."""
+    if total_train_samples <= 0 or epochs <= 0 or effective_batch <= 0:
+        raise ValueError(
+            f"Cannot derive the step count from samples={total_train_samples}, epochs={epochs}, "
+            f"effective_batch={effective_batch}"
+        )
+    return math.ceil(total_train_samples * epochs / effective_batch)
+
+
+def normalize_for_wer(text: str) -> str:
+    """Lowercase without punctuation: the usual ASR scoring, independent of capitalisation and commas."""
+    text = unicodedata.normalize("NFC", text).lower()
+    return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
 def compute_simple_wer(refs: List[str], hyps: List[str]) -> float:
     """Výpočet Word Error Rate (WER) bez závislosti na externích balíčcích."""
     total_words = 0
@@ -246,6 +271,66 @@ def compute_simple_wer(refs: List[str], hyps: List[str]) -> float:
     return (total_edits / max(total_words, 1)) * 100.0
 
 
+def convert_nemo_to_tstt(nemo_dir: str, out_path: Path, tstt_repo_dir: Path, quant: str, is_tdt: bool) -> None:
+    """Runs tools/convert.py of the tstt repository on an extracted `.nemo` directory."""
+    cmd = [
+        sys.executable,
+        str(tstt_repo_dir / "tools" / "convert.py"),
+        nemo_dir,
+        str(out_path),
+        "--quant",
+        quant,
+        "--fold-ln",
+    ]
+    if is_tdt:
+        cmd.append("--tdt")
+    subprocess.run(cmd, cwd=str(tstt_repo_dir), check=True)
+
+
+def write_eval_wavs(entries: List[dict], wav_dir: Path) -> List[Tuple[str, Path, str]]:
+    """Converts the manifest audio to the 16-bit WAV the C99 binary reads; returns (id, wav path, reference)."""
+    items: List[Tuple[str, Path, str]] = []
+    for idx, item in enumerate(entries):
+        flac_path = Path(item["audio_filepath"])
+        if not flac_path.exists():
+            raise FileNotFoundError(f"Testovací nahrávka z manifestu neexistuje: {flac_path}")
+        data, sr = sf.read(str(flac_path), dtype="float32")
+        if data.ndim > 1:
+            data = data.mean(axis=-1)
+        utt_id = f"eval_{idx:05d}"
+        wav_path = wav_dir / f"{utt_id}.wav"
+        pcm16 = np.clip(data * 32767.0, -32768, 32767).astype(np.int16)
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm16.tobytes())
+        items.append((utt_id, wav_path, item["text"].strip()))
+    return items
+
+
+def transcribe_with_tstt(tstt_bin: Path, model_path: Path, items: List[Tuple[str, Path, str]], threads: int) -> List[str]:
+    """Transcribes all items in one run of the C99 binary (list mode: `id<TAB>wav` in, `id<TAB>text` out)."""
+    with tempfile.TemporaryDirectory(prefix="tstt_eval_list_") as list_dir:
+        list_path = Path(list_dir) / "list.tsv"
+        list_path.write_text("".join(f"{utt_id}\t{wav_path}\n" for utt_id, wav_path, _ in items), encoding="utf-8")
+        res = subprocess.run(
+            [str(tstt_bin), "-m", str(model_path), "-t", str(threads), "-l", str(list_path)],
+            capture_output=True,
+            text=True,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"`tstt` selhal na {model_path.name} (exit code {res.returncode}): {res.stderr.strip()[-2000:]}")
+    hyps_by_id: Dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        utt_id, _, hyp = line.partition("\t")
+        hyps_by_id[utt_id] = hyp.strip()
+    missing = [utt_id for utt_id, _, _ in items if utt_id not in hyps_by_id]
+    if missing:
+        raise RuntimeError(f"`tstt` nevrátil přepis pro {len(missing)} nahrávek (např. {missing[0]}).")
+    return [hyps_by_id[utt_id] for utt_id, _, _ in items]
+
+
 def export_to_tstt_and_benchmark(
     nemo_path: Path,
     out_tstt_path: Path,
@@ -253,10 +338,12 @@ def export_to_tstt_and_benchmark(
     is_tdt: bool,
     test_manifest_path: Path,
     num_preview_samples: int = 12,
+    eval_threads: int = 4,
 ) -> None:
     """
-    Převede natrénovaný `.nemo` model na `.q8.tstt` a přímo pomocí C99 binárky `build/tstt`
-    přepíše sadu reálných českých testovacích vět a spočítá ukázkové WER.
+    Převede natrénovaný `.nemo` model na `.q8.tstt` a přímo v C99 binárce `build/tstt` změří WER
+    na celé testovací sadě - pro int8 soubor i pro float32 konverzi téhož modelu, takže je vidět,
+    kolik chyb přidává kvantizace a kolik jich má model sám.
     """
     if not (tstt_repo_dir / "Makefile").exists():
         tstt_repo_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -268,75 +355,45 @@ def export_to_tstt_and_benchmark(
     subprocess.run(["make"], cwd=str(tstt_repo_dir), check=True)
     tstt_bin = tstt_repo_dir / "build" / "tstt"
 
-    out_tstt_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="final_nemo_extract_") as tmp_extract:
-        print(f"\n=== Exportuji {nemo_path.name} -> {out_tstt_path.name} (int8 kvantizace + fold-ln) ===")
-        with tarfile.open(nemo_path, mode="r:*") as tf:
-            tf.extractall(tmp_extract)
-
-        cmd = [
-            sys.executable,
-            str(tstt_repo_dir / "tools" / "convert.py"),
-            tmp_extract,
-            str(out_tstt_path),
-            "--quant",
-            "q8",
-            "--fold-ln",
-        ]
-        if is_tdt:
-            cmd.append("--tdt")
-        subprocess.run(cmd, cwd=str(tstt_repo_dir), check=True)
-
-    size_mb = out_tstt_path.stat().st_size / (1024 * 1024)
-    print(f"[HOTOVO] Finální C99/Wasm model uložen na Google Drive: {out_tstt_path} ({size_mb:.1f} MB)")
-
-    # Ukázkový přepis reálných českých nahrávek přímo přes C99 engine `build/tstt`
     entries = []
     with open(test_manifest_path, "r", encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 entries.append(json.loads(line))
-            if len(entries) >= num_preview_samples:
-                break
 
-    if not entries:
-        return
+    out_tstt_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="final_nemo_extract_") as tmp_extract:
+        print(f"\n=== Exportuji {nemo_path.name} -> {out_tstt_path.name} (int8 kvantizace + fold-ln) ===")
+        with tarfile.open(nemo_path, mode="r:*") as tf:
+            tf.extractall(tmp_extract)
+        convert_nemo_to_tstt(tmp_extract, out_tstt_path, tstt_repo_dir, quant="q8", is_tdt=is_tdt)
+        size_mb = out_tstt_path.stat().st_size / (1024 * 1024)
+        print(f"[HOTOVO] Finální C99/Wasm model uložen na Google Drive: {out_tstt_path} ({size_mb:.1f} MB)")
 
-    print(f"\n=== Živý test českého přepisu v C99 enginu `tstt` ({len(entries)} vět z test setu) ===")
-    refs: List[str] = []
-    hyps: List[str] = []
+        if not entries:
+            print("[INFO] Testovací manifest je prázdný, vyhodnocení přeskočeno.")
+            return
 
-    with tempfile.TemporaryDirectory(prefix="tstt_eval_wavs_") as wav_dir:
-        for idx, item in enumerate(entries):
-            flac_path = Path(item["audio_filepath"])
-            if not flac_path.exists():
-                continue
-            data, sr = sf.read(str(flac_path), dtype="float32")
-            if data.ndim > 1:
-                data = data.mean(axis=-1)
-            wav_path = Path(wav_dir) / f"eval_{idx:03d}.wav"
-            pcm16 = np.clip(data * 32767.0, -32768, 32767).astype(np.int16)
-            with wave.open(str(wav_path), "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sr)
-                wf.writeframes(pcm16.tobytes())
+        print(f"\n=== Vyhodnocení v C99 enginu `tstt` na {len(entries)} větách z {test_manifest_path} ===")
+        with tempfile.TemporaryDirectory(prefix="tstt_eval_") as eval_dir:
+            items = write_eval_wavs(entries, Path(eval_dir))
+            refs = [ref for _, _, ref in items]
+            hyps_q8 = transcribe_with_tstt(tstt_bin, out_tstt_path, items, eval_threads)
 
-            res = subprocess.run(
-                [str(tstt_bin), "-m", str(out_tstt_path), "-t", "4", str(wav_path)],
-                capture_output=True,
-                text=True,
-            )
-            hyp = res.stdout.strip()
-            ref = item["text"].strip()
-            refs.append(ref)
-            hyps.append(hyp)
-            print(f"\n[{idx + 1:02d}] REF : {ref}")
-            print(f"     TSTT: {hyp}")
+            f32_path = Path(eval_dir) / "reference.f32.tstt"
+            convert_nemo_to_tstt(tmp_extract, f32_path, tstt_repo_dir, quant="f32", is_tdt=is_tdt)
+            hyps_f32 = transcribe_with_tstt(tstt_bin, f32_path, items, eval_threads)
 
-    if refs:
-        sample_wer = compute_simple_wer(refs, hyps)
-        print(f"\n>>> Ukázkové WER přímo z int8 C99 binárky `tstt` ({len(refs)} vět): {sample_wer:.2f} % <<<")
+    for idx in range(min(num_preview_samples, len(refs))):
+        print(f"\n[{idx + 1:02d}] REF : {refs[idx]}")
+        print(f"     TSTT: {hyps_q8[idx]}")
+
+    norm_refs = [normalize_for_wer(r) for r in refs]
+    print(f"\n>>> WER na {len(refs)} testovacích větách (malá písmena, bez interpunkce) <<<")
+    for label, hyps in (("int8 (.q8.tstt)", hyps_q8), ("float32 předloha", hyps_f32)):
+        wer_norm = compute_simple_wer(norm_refs, [normalize_for_wer(h) for h in hyps])
+        wer_verbatim = compute_simple_wer(refs, hyps)
+        print(f"    {label:<18}: {wer_norm:6.2f} %   (doslovně včetně velkých písmen a interpunkce: {wer_verbatim:.2f} %)")
 
 
 def main() -> None:
@@ -364,7 +421,8 @@ def main() -> None:
         "--max-steps",
         type=int,
         default=0,
-        help="Počet trénovacích kroků Fáze 2 (0 = automaticky 8 000 pro pilot, 25 000 pro full)",
+        help="Počet trénovacích kroků Fáze 2 (0 = automaticky podle množství dat: "
+        f"{STAGE2_EPOCHS['pilot']} průchodů daty pro pilot, {STAGE2_EPOCHS['full']} pro full)",
     )
     parser.add_argument("--batch-size", type=int, default=0, help="Ruční přepsání micro-batch size")
     parser.add_argument(
@@ -410,8 +468,16 @@ def main() -> None:
         )
 
     local_meta = stage_data_to_local_ssd(args.data_dir, args.local_cache_dir)
-    mode = local_meta.get("mode", "pilot")
-    stage2_max_steps = args.max_steps or (8000 if mode == "pilot" else 25000)
+    mode = local_meta["mode"]
+    stage2_max_steps = args.max_steps or auto_stage2_steps(
+        total_train_samples=int(local_meta["total_train_samples"]),
+        epochs=STAGE2_EPOCHS[mode],
+        effective_batch=TARGET_EFFECTIVE_BATCH,
+    )
+    print(
+        f"[INFO] Fáze 2: {stage2_max_steps} kroků "
+        f"({local_meta['total_train_samples']} vět, {local_meta['total_train_hours']} h trénovacích dat)"
+    )
 
     if not args.export_only:
         gpu_prof = detect_gpu_profile(is_tdt=preset["is_tdt"], override_batch_size=args.batch_size)

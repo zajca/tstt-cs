@@ -3,7 +3,8 @@
 Příprava českých ASR datasetů pro fine-tuning modelů kompatibilních s tstt.
 
 Funkce skriptu (určeno pro spuštění na bezplatném CPU runtime v Google Colabu):
-1. Streamuje veřejné české datasety z Hugging Face (streaming=True -> nežere lokální disk).
+1. Streamuje veřejné české datasety z Hugging Face (streaming=True -> nežere lokální disk);
+   ParCzech4Speech čte přímo z jeho WebDataset .tar shardů (vždy jen jeden shard na lokálním disku).
 2. Čistí a normalizuje české přepisy:
    - Režim PnC (pro Parakeet-TDT 110M): zachovává velká písmena a českou interpunkci.
    - Režim lowercase (pro Conformer-CTC Small 14M): převádí na malá písmena bez interpunkce.
@@ -24,11 +25,15 @@ import math
 import os
 import random
 import re
+import shutil
 import tarfile
+import tempfile
 import unicodedata
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -85,6 +90,11 @@ def normalize_czech_text(text: str, keep_pnc: bool = True) -> str:
     # Odstranění osiřelé pomlčky na začátku/konci
     text = text.strip("- ").strip()
     return text
+
+
+def contains_digit(text: str) -> bool:
+    """True when the transcript writes a number with digits instead of spelling it out."""
+    return any(ch.isdigit() for ch in text)
 
 
 def is_valid_utterance(
@@ -326,23 +336,19 @@ def decode_audio_to_16k_mono(audio_obj) -> Optional[np.ndarray]:
     return None
 
 
-def safe_iter_hf_dataset(
-    repo_candidates: List[Tuple[str, Optional[str], Optional[str]]],
-    split: str,
-    text_columns: List[str],
-    hf_token: Optional[str] = None,
-    filter_fn=None,
-) -> Iterator[Tuple[np.ndarray, str]]:
-    """
-    Odolný streaming iterátor přes Hugging Face audio dataset.
-    Používá `Audio(decode=False)` (takže v datasets v4 na Pythonu 3.13 nenaráží na torchcodec AudioDecoder)
-    a přeskakuje jednotlivé poškozené audio soubory bez pádu celého běhu.
-    """
-    from datasets import Audio, load_dataset
+RepoCandidate = Tuple[str, Optional[str], Optional[str]]  # (repo_id, subset, revision)
 
-    ds = None
-    chosen_repo = None
-    for repo_id, subset, revision in repo_candidates:
+
+def open_first_available_stream(
+    repo_candidates: List[RepoCandidate],
+    split: str,
+    hf_token: Optional[str] = None,
+):
+    """Opens the first candidate that loads; returns (dataset, label, candidate) or None when none does."""
+    from datasets import load_dataset
+
+    for candidate in repo_candidates:
+        repo_id, subset, revision = candidate
         try:
             kwargs = {"split": split, "streaming": True}
             if hf_token:
@@ -353,21 +359,55 @@ def safe_iter_hf_dataset(
                 ds = load_dataset(repo_id, subset, **kwargs)
             else:
                 ds = load_dataset(repo_id, **kwargs)
-            # decode=False vrátí surové MP3/FLAC/WAV bajty přímo z Parquetu bez torchcodec wrapperu
-            try:
-                ds = ds.cast_column("audio", Audio(decode=False))
-            except Exception:
-                ds = ds.cast_column("audio", Audio(sampling_rate=16000))
-            chosen_repo = f"{repo_id} ({subset or 'default'}, split={split})"
-            print(f"[OK] Připojen stream: {chosen_repo}")
-            break
         except Exception as exc:
             print(f"[INFO] Přeskakuji {repo_id} ({subset}, rev={revision}, split={split}): {exc}")
-            ds = None
+            continue
+        return ds, f"{repo_id} ({subset or 'default'}, split={split})", candidate
+    return None
 
-    if ds is None:
+
+def pin_available_candidate(
+    repo_candidates: List[RepoCandidate],
+    split: str,
+    hf_token: Optional[str] = None,
+) -> RepoCandidate:
+    """
+    Picks the one candidate every split of a corpus is read from. Training and held-out splits must come from
+    the same release, otherwise the held-out clips of one release leak into the training data of another.
+    """
+    opened = open_first_available_stream(repo_candidates, split, hf_token)
+    if opened is None:
+        raise RuntimeError(f"Žádný z kandidátů se nepodařilo otevřít (split '{split}'): {repo_candidates}")
+    return opened[2]
+
+
+def safe_iter_hf_dataset(
+    repo_candidates: List[RepoCandidate],
+    split: str,
+    text_columns: List[str],
+    hf_token: Optional[str] = None,
+    filter_fn=None,
+    on_yield: Optional[Callable[[dict], None]] = None,
+) -> Iterator[Tuple[np.ndarray, str]]:
+    """
+    Odolný streaming iterátor přes Hugging Face audio dataset.
+    Používá `Audio(decode=False)` (takže v datasets v4 na Pythonu 3.13 nenaráží na torchcodec AudioDecoder)
+    a přeskakuje jednotlivé poškozené audio soubory bez pádu celého běhu.
+    `on_yield` dostane celý řádek datasetu každého vráceného vzorku.
+    """
+    from datasets import Audio
+
+    opened = open_first_available_stream(repo_candidates, split, hf_token)
+    if opened is None:
         print(f"[VAROVÁNÍ] Žádný z kandidátů pro split '{split}' se nepodařilo otevřít: {repo_candidates}")
         return
+    ds, chosen_repo, _ = opened
+    # decode=False vrátí surové MP3/FLAC/WAV bajty přímo z Parquetu bez torchcodec wrapperu
+    try:
+        ds = ds.cast_column("audio", Audio(decode=False))
+    except Exception:
+        ds = ds.cast_column("audio", Audio(sampling_rate=16000))
+    print(f"[OK] Připojen stream: {chosen_repo}")
 
     it = iter(ds)
     consecutive_errors = 0
@@ -401,6 +441,8 @@ def safe_iter_hf_dataset(
                 break
             continue
 
+        if on_yield is not None:
+            on_yield(row)
         yield arr, text_val
 
 
@@ -408,12 +450,13 @@ def safe_iter_hf_dataset(
 class SourceBudget:
     name: str
     prefix: str
-    candidates: List[Tuple[str, Optional[str], Optional[str]]]
-    split: str
-    text_cols: List[str]
+    # Called as open_stream(hf_token=...); yields (16 kHz mono audio, raw transcript).
+    open_stream: Callable[..., Iterator[Tuple[np.ndarray, str]]]
     max_hours: float
+    # The run fails when the source delivers less: it is unreachable, gated or its layout changed.
+    # 0 marks an optional source (needs an HF_TOKEN with access granted on the Hub).
+    min_hours: float
     upsample_reps: int = 1
-    filter_fn: Optional[ object ] = None
 
 
 def parczech_clean_filter(row: dict) -> bool:
@@ -421,92 +464,307 @@ def parczech_clean_filter(row: dict) -> bool:
     ParCzech4Speech obsahuje jak přesné přepisy, tak volnější stenografické záznamy.
     Vybíráme pouze věty, kde oficiální stenozáznam (true_text) velmi těsně odpovídá
     skutečně vyřčeným slovům (nízká editační vzdálenost vůči Whisper zarovnání).
+    `row` jsou metadata jednoho segmentu (obsah jeho `<klíč>.json`).
     """
     seg_dist = row.get("seg_edit_dist")
     n_words = row.get("n_true_words")
     if seg_dist is not None and n_words:
-        # Max ~10 % odchylka znaků / slov mezi mluveným projevem a stenozáznamem
+        # seg_edit_dist je znaková vzdálenost: 0,6 znaku na slovo odpovídá ~10 % odchylce znaků
+        # mezi mluveným projevem a stenozáznamem
         if seg_dist > max(2, int(n_words * 0.6)):
             return False
     return True
 
 
-def build_training_budgets(mode: str, keep_pnc: bool) -> List[SourceBudget]:
-    cv_candidates = [
-        ("deepdml/common_voice_26_0", "cs", None),
-        ("fsicoli/common_voice_22_0", "cs", None),
-        ("fixie-ai/common_voice_17_0", "cs", None),
-    ]
-    voxpopuli_cols = ["raw_text", "normalized_text"] if keep_pnc else ["normalized_text", "raw_text"]
+@dataclass(frozen=True)
+class HeldOutClips:
+    """Common Voice clips reserved for validation/testing, by file, by sentence and by speaker."""
+
+    clip_names: FrozenSet[str]
+    sentences: FrozenSet[str]
+    speakers: FrozenSet[str]
+
+
+def cv_clip_name(path: Optional[str]) -> str:
+    return os.path.basename(path or "")
+
+
+def cv_sentence_key(sentence: Optional[str]) -> str:
+    return " ".join((sentence or "").lower().split())
+
+
+def collect_cv_heldout(
+    candidate: RepoCandidate,
+    splits: List[str],
+    hf_token: Optional[str] = None,
+) -> HeldOutClips:
+    """
+    Reads the clip names and sentences of the held-out Common Voice splits (no audio is decoded).
+    Speakers are left empty: only the speakers of the clips written to the validation set are held out.
+    """
+    clip_names, sentences = set(), set()
+    for split in splits:
+        opened = open_first_available_stream([candidate], split, hf_token)
+        if opened is None:
+            raise RuntimeError(f"Nelze načíst split '{split}' z {candidate[0]} pro vyřazení validačních nahrávek.")
+        ds, label, _ = opened
+        for row in ds.select_columns(["path", "sentence"]):
+            clip_names.add(cv_clip_name(row.get("path")))
+            sentences.add(cv_sentence_key(row.get("sentence")))
+        print(f"[OK] Vyřazovací seznam z {label}: celkem {len(clip_names)} nahrávek, {len(sentences)} vět")
+    return HeldOutClips(frozenset(clip_names), frozenset(sentences), frozenset())
+
+
+def is_cv_training_clip(row: dict, heldout: HeldOutClips) -> bool:
+    """
+    The `validated` and `other` splits repeat held-out clips, their sentences (read by other people) and their
+    speakers (reading other sentences). All three are dropped so the validation WER measures unseen text and voices.
+    """
+    if cv_clip_name(row.get("path")) in heldout.clip_names:
+        return False
+    if cv_sentence_key(row.get("sentence")) in heldout.sentences:
+        return False
+    return (row.get("client_id") or "") not in heldout.speakers
+
+
+def is_unflagged_cv_training_clip(row: dict, heldout: HeldOutClips) -> bool:
+    """For the unreviewed `other` split: a training clip no listener has voted down."""
+    return is_cv_training_clip(row, heldout) and not (row.get("down_votes") or 0)
+
+
+def iter_webdataset_pairs(tar_path: Path) -> Iterator[Tuple[dict, bytes]]:
+    """Yields (metadata, FLAC bytes) per sample of a WebDataset tar: adjacent `<key>.json` + `<key>.flac` members."""
+    with tarfile.open(tar_path, mode="r|") as tf:
+        current_key: Optional[str] = None
+        meta: Optional[dict] = None
+        audio: Optional[bytes] = None
+        for member in tf:
+            if not member.isfile():
+                continue
+            key, _, ext = member.name.rpartition(".")
+            if key != current_key:
+                current_key, meta, audio = key, None, None
+            payload = tf.extractfile(member).read()
+            if ext == "json":
+                meta = json.loads(payload)
+            elif ext == "flac":
+                audio = payload
+            if meta is not None and audio is not None:
+                yield meta, audio
+                meta, audio = None, None
+
+
+def download_shard(repo_id: str, filename: str, scratch_dir: Path, hf_token: Optional[str], attempts: int) -> Path:
+    """Downloads one dataset file to the scratch directory, retrying transient failures."""
+    from huggingface_hub import hf_hub_download
+
+    for attempt in range(1, attempts + 1):
+        try:
+            return Path(
+                hf_hub_download(repo_id, filename, repo_type="dataset", token=hf_token, local_dir=str(scratch_dir))
+            )
+        # The HTTP client (and so the exception types) differs between huggingface_hub major versions.
+        except Exception as exc:
+            print(f"[VAROVÁNÍ] Stažení {filename} selhalo (pokus {attempt}/{attempts}): {exc}")
+            if attempt == attempts:
+                raise
+    raise ValueError(f"attempts must be >= 1, got {attempts}")
+
+
+def iter_parczech_shards(
+    repo_id: str,
+    shard_prefix: str,
+    seed: int,
+    max_repeats_per_speaker_text: int,
+    download_attempts: int,
+    max_consecutive_decode_errors: int,
+    filter_fn: Optional[Callable[[dict], bool]] = None,
+    hf_token: Optional[str] = None,
+) -> Iterator[Tuple[np.ndarray, str]]:
+    """
+    Yields (16 kHz mono audio, official transcript) from the WebDataset shards of ParCzech4Speech.
+
+    The shards are read with `tarfile`, not `datasets`: the latter needs torchcodec to stream audio members of
+    a tar. Shards are visited in a seeded random order because they are chronological, so a partial budget
+    still spans many sittings and speakers. Formulaic sentences ("Děkuji.", "Prosím, máte slovo.") are capped
+    per speaker so they do not dominate the parliamentary data.
+    """
+    from huggingface_hub import HfApi
+
+    shard_files = sorted(
+        name
+        for name in HfApi().list_repo_files(repo_id, repo_type="dataset", token=hf_token)
+        if name.startswith(shard_prefix) and name.endswith(".tar")
+    )
+    if not shard_files:
+        raise RuntimeError(f"V {repo_id} nejsou žádné soubory {shard_prefix}*.tar - změnila se struktura datasetu?")
+    random.Random(seed).shuffle(shard_files)
+    print(f"[OK] Připojen zdroj: {repo_id} ({len(shard_files)} shardů {shard_prefix}*.tar)")
+
+    repeats: Counter = Counter()
+    consecutive_errors = 0
+    scratch_dir = Path(tempfile.mkdtemp(prefix="parczech_shard_"))
+    try:
+        for shard_name in shard_files:
+            local_path = download_shard(repo_id, shard_name, scratch_dir, hf_token, download_attempts)
+            try:
+                for meta, flac_bytes in iter_webdataset_pairs(local_path):
+                    text = meta.get("true_text")
+                    if not isinstance(text, str) or not text.strip():
+                        continue
+                    if filter_fn is not None and not filter_fn(meta):
+                        continue
+                    if (meta.get("speaker_text_cnt") or 1) > 1:
+                        repeat_key = (meta.get("speaker"), text)
+                        if repeats[repeat_key] >= max_repeats_per_speaker_text:
+                            continue
+                        repeats[repeat_key] += 1
+                    try:
+                        arr = decode_audio_to_16k_mono({"bytes": flac_bytes})
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        consecutive_errors += 1
+                        print(f"[VAROVÁNÍ] Poškozené audio v {shard_name}: {exc}")
+                        if consecutive_errors >= max_consecutive_decode_errors:
+                            raise RuntimeError(
+                                f"{consecutive_errors} poškozených nahrávek za sebou v {shard_name}, končím."
+                            ) from exc
+                        continue
+                    consecutive_errors = 0
+                    if arr is None or arr.size == 0:
+                        continue
+                    yield arr, text
+            finally:
+                local_path.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+
+
+def ensure_source_floor(src: SourceBudget, delivered_hours: float) -> None:
+    """Stops the run when a source delivered less than its floor, so nobody trains on a fraction of the data."""
+    if delivered_hours < src.min_hours:
+        raise RuntimeError(
+            f"Zdroj '{src.name}' dodal jen {delivered_hours:.1f} h, očekáváno alespoň {src.min_hours:.1f} h. "
+            "Zdroj je nedostupný, zamčený nebo změnil strukturu - příprava dat se zastavuje, "
+            "aby se netrénovalo na zlomku dat."
+        )
+
+
+def build_training_budgets(
+    mode: str,
+    keep_pnc: bool,
+    cv_candidate: RepoCandidate,
+    cv_heldout: HeldOutClips,
+    seed: int,
+) -> List[SourceBudget]:
+    cv_filter = partial(is_cv_training_clip, heldout=cv_heldout)
+    # `validated` holds every clip confirmed by listeners; the official `train` split is a third of it
+    # (one recording per sentence).
+    cv_validated = partial(
+        safe_iter_hf_dataset,
+        repo_candidates=[cv_candidate],
+        split="validated",
+        text_columns=["sentence", "text"],
+        filter_fn=cv_filter,
+    )
+    # `other` are clips still waiting for a second listener; about 96 % of the reviewed Czech clips pass.
+    cv_other = partial(
+        safe_iter_hf_dataset,
+        repo_candidates=[cv_candidate],
+        split="other",
+        text_columns=["sentence", "text"],
+        filter_fn=partial(is_unflagged_cv_training_clip, heldout=cv_heldout),
+    )
+    # With punctuation only `raw_text` qualifies: `normalized_text` is lowercase without punctuation and would
+    # teach the model both styles.
+    voxpopuli = partial(
+        safe_iter_hf_dataset,
+        repo_candidates=[
+            ("facebook/voxpopuli", "cs", None),
+            ("facebook/voxpopuli", "cs", "refs/convert/parquet"),
+        ],
+        split="train",
+        text_columns=["raw_text"] if keep_pnc else ["normalized_text"],
+    )
+    parczech = partial(
+        iter_parczech_shards,
+        repo_id="ufal/parczech4speech-segmented",
+        shard_prefix="data/train-",
+        seed=seed,
+        max_repeats_per_speaker_text=3,
+        download_attempts=5,
+        max_consecutive_decode_errors=50,
+        filter_fn=parczech_clean_filter,
+    )
 
     if mode == "pilot":
-        # ~90-110 hodin: rychlé stažení (~5 GB ve FLACu), ideální na první 2h test v Colabu
+        # ~100 hodin (~6 GB ve FLACu): rychlé ověření celé pipeline před plným během
         return [
             SourceBudget(
-                name="Common Voice CS",
+                name="Common Voice CS (validated)",
                 prefix="cv",
-                candidates=cv_candidates,
-                split="train",
-                text_cols=["sentence", "text"],
-                max_hours=75.0,
-                upsample_reps=1,
+                open_stream=cv_validated,
+                max_hours=30.0,
+                min_hours=15.0,
             ),
             SourceBudget(
                 name="VoxPopuli CS",
                 prefix="vp",
-                candidates=[
-                    ("facebook/voxpopuli", "cs", None),
-                    ("facebook/voxpopuli", "cs", "refs/convert/parquet"),
-                ],
-                split="train",
-                text_cols=voxpopuli_cols,
-                max_hours=35.0,
-                upsample_reps=1,
+                open_stream=voxpopuli,
+                max_hours=20.0,
+                min_hours=15.0,
+            ),
+            SourceBudget(
+                name="ParCzech4Speech (čistě filtrované věty)",
+                prefix="pc",
+                open_stream=parczech,
+                max_hours=50.0,
+                min_hours=45.0,
             ),
         ]
 
-    # Režim "full": ~450 hodin vyváženého českého mixu (~22 GB ve FLACu)
-    # Vejde se pohodlně jak na Google Drive, tak na lokální NVMe v Colabu a do rozpočtu ~200 CCU.
+    # Režim "full": ~750 hodin unikátního audia (~45 GB ve FLACu). Čtená řeč z domácích mikrofonů
+    # (Common Voice) tvoří zhruba třetinu, zbytek jsou parlamentní projevy.
     return [
         SourceBudget(
-            name="Common Voice CS (2x s akustickou perturbací)",
+            name="Common Voice CS (validated, 2x s akustickou perturbací)",
             prefix="cv",
-            candidates=cv_candidates,
-            split="train",
-            text_cols=["sentence", "text"],
-            max_hours=100.0,  # 100h * 2 = ~200 efektivních hodin domácích mikrofonů
+            open_stream=cv_validated,
+            max_hours=100.0,
+            min_hours=15.0,
             upsample_reps=2,
+        ),
+        SourceBudget(
+            name="Common Voice CS (other)",
+            prefix="cvo",
+            open_stream=cv_other,
+            max_hours=250.0,
+            min_hours=90.0,
         ),
         SourceBudget(
             name="VoxPopuli CS",
             prefix="vp",
-            candidates=[
-                ("facebook/voxpopuli", "cs", None),
-                ("facebook/voxpopuli", "cs", "refs/convert/parquet"),
-            ],
-            split="train",
-            text_cols=voxpopuli_cols,
+            open_stream=voxpopuli,
             max_hours=65.0,
-            upsample_reps=1,
+            min_hours=20.0,
         ),
         SourceBudget(
-            name="YodaLingua Czech",
+            name="YodaLingua Czech (volitelný, vyžaduje schválený přístup na Hugging Face)",
             prefix="yl",
-            candidates=[("Thomcles/YodaLingua-Czech", None, None)],
-            split="train",
-            text_cols=["text", "sentence"],
+            open_stream=partial(
+                safe_iter_hf_dataset,
+                repo_candidates=[("Thomcles/YodaLingua-Czech", None, None)],
+                split="train",
+                text_columns=["text", "sentence"],
+            ),
             max_hours=85.0,
-            upsample_reps=1,
+            min_hours=0.0,
         ),
         SourceBudget(
             name="ParCzech4Speech (čistě filtrované věty)",
             prefix="pc",
-            candidates=[("ufal/parczech4speech-segmented", None, None)],
-            split="train",
-            text_cols=["true_text", "rec_text"],
-            max_hours=150.0,
-            upsample_reps=1,
-            filter_fn=parczech_clean_filter,
+            open_stream=parczech,
+            max_hours=500.0,
+            min_hours=450.0,
         ),
     ]
 
@@ -523,7 +781,7 @@ def main() -> None:
         "--mode",
         choices=["pilot", "full"],
         default="pilot",
-        help="'pilot' (~100 h, ~5 GB) pro rychlé ověření, 'full' (~450-500 h, ~22 GB) pro produkční kvalitu",
+        help="'pilot' (~100 h, ~6 GB) pro rychlé ověření, 'full' (~750 h, ~45 GB) pro produkční kvalitu",
     )
     parser.add_argument(
         "--keep-pnc",
@@ -535,13 +793,19 @@ def main() -> None:
         "--num-shards",
         type=int,
         default=0,
-        help="Počet .tar shardů (0 = automaticky 16 pro pilot, 48 pro full)",
+        help="Počet .tar shardů (0 = automaticky 16 pro pilot, 64 pro full)",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--keep-digit-utterances",
+        action="store_true",
+        default=False,
+        help="Ponechat v tréninku i věty, jejichž přepis píše čísla číslicemi (výchozí: vyřadit je)",
+    )
     args = parser.parse_args()
 
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-    num_shards = args.num_shards or (16 if args.mode == "pilot" else 48)
+    num_shards = args.num_shards or (16 if args.mode == "pilot" else 64)
 
     done_marker = args.output_dir / "DONE.json"
     if done_marker.exists():
@@ -553,29 +817,73 @@ def main() -> None:
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
+    cv_candidates: List[RepoCandidate] = [
+        ("deepdml/common_voice_26_0", "cs", None),
+        ("fsicoli/common_voice_22_0", "cs", None),
+        ("fixie-ai/common_voice_17_0", "cs", None),
+    ]
+    cv_candidate = pin_available_candidate(cv_candidates, split="validation", hf_token=hf_token)
+    print(f"[OK] Common Voice se čte z {cv_candidate[0]}")
+    cv_heldout = collect_cv_heldout(cv_candidate, splits=["validation", "test"], hf_token=hf_token)
+
+    # 1. Validační sada: začátek splitu `validation` z Common Voice. Vzniká před trénovacími daty,
+    # protože mluvčí jejích nahrávek se z tréninku vyřazují.
+    print("\n--- Připravuji validační sadu (cca 2 hodiny) ---")
+    val_speakers = set()
+
+    def iter_val_samples() -> Iterator[Tuple[str, np.ndarray, str]]:
+        stream = safe_iter_hf_dataset(
+            [cv_candidate],
+            split="validation",
+            text_columns=["sentence", "text"],
+            hf_token=hf_token,
+            on_yield=lambda row: val_speakers.add(row.get("client_id") or ""),
+        )
+        for idx, (arr, txt) in enumerate(stream):
+            yield f"val_{idx:06d}", arr, txt
+
+    val_manifest = args.output_dir / "val" / "val_manifest.json"
+    val_count, val_hours = write_flat_split(
+        iter_val_samples(),
+        out_dir=args.output_dir / "val",
+        manifest_path=val_manifest,
+        keep_pnc=args.keep_pnc,
+        max_hours=2.0,
+    )
+    print(f"[OK] Validační sada: {val_count} vět ({val_hours:.2f} h, {len(val_speakers)} mluvčích) -> {val_manifest}")
+    if val_count == 0:
+        raise RuntimeError(f"Validační sada z {cv_candidate[0]} je prázdná - bez ní nelze vybírat nejlepší checkpoint.")
+    # Only the speakers of the validation set are kept out of training: the full `validation` and `test`
+    # splits hold most Czech speakers, including the ones with tens of thousands of clips.
+    cv_heldout = replace(cv_heldout, speakers=frozenset(val_speakers))
+
+    # 2. Trénovací data
+    budgets = build_training_budgets(
+        args.mode,
+        keep_pnc=args.keep_pnc,
+        cv_candidate=cv_candidate,
+        cv_heldout=cv_heldout,
+        seed=args.seed,
+    )
+    source_stats: Dict[str, float] = {}
     train_shards_dir = args.output_dir / "train_shards"
     writer = ShardedTarWriter(train_shards_dir, num_shards=num_shards, seed=args.seed)
     rng = random.Random(args.seed)
-
-    budgets = build_training_budgets(args.mode, keep_pnc=args.keep_pnc)
-    source_stats: Dict[str, float] = {}
 
     for src in budgets:
         print(f"\n--- Zpracovávám zdroj: {src.name} (cíl: max {src.max_hours:.1f} h unikátního audia) ---")
         src_unique_hours = 0.0
         src_idx = 0
-        stream = safe_iter_hf_dataset(
-            repo_candidates=src.candidates,
-            split=src.split,
-            text_columns=src.text_cols,
-            hf_token=hf_token,
-            filter_fn=src.filter_fn,
-        )
+        stream = src.open_stream(hf_token=hf_token)
 
         for audio_arr, raw_text in stream:
             dur = float(len(audio_arr)) / 16000.0
             norm_text = normalize_czech_text(raw_text, keep_pnc=args.keep_pnc)
             if not is_valid_utterance(norm_text, dur):
+                continue
+            # Common Voice spells numbers out; digits in the other corpora would teach the model two
+            # spellings of the same spoken words.
+            if not args.keep_digit_utterances and contains_digit(norm_text):
                 continue
 
             # Zápis originálu
@@ -606,8 +914,11 @@ def main() -> None:
             if src_unique_hours >= src.max_hours:
                 break
 
+        # Releases the source (the ParCzech reader deletes its downloaded shard) once the budget is filled.
+        stream.close()
         source_stats[src.name] = round(src_unique_hours, 2)
         print(f"--- Hotovo {src.name}: načteno {src_unique_hours:.2f} unikátních hodin ({src_idx} vět) ---")
+        ensure_source_floor(src, src_unique_hours)
 
     if writer.total_samples < 100:
         raise RuntimeError(
@@ -616,37 +927,6 @@ def main() -> None:
 
     global_manifest, corpus_txt = writer.close_and_write_manifests()
     print(f"\n[OK] Trénovací shardy zapsány: {writer.total_samples} vzorků ({writer.total_hours:.2f} h)")
-
-    # 2. Validační split (Common Voice validation/test nebo VoxPopuli dev)
-    print("\n--- Připravuji validační sadu (cca 2 hodiny) ---")
-    cv_val_candidates = [
-        ("deepdml/common_voice_26_0", "cs", None),
-        ("fsicoli/common_voice_22_0", "cs", None),
-        ("fixie-ai/common_voice_17_0", "cs", None),
-        ("facebook/voxpopuli", "cs", None),
-    ]
-
-    def iter_val_samples() -> Iterator[Tuple[str, np.ndarray, str]]:
-        idx = 0
-        for split_name in ["validation", "dev"]:
-            for arr, txt in safe_iter_hf_dataset(
-                cv_val_candidates,
-                split=split_name,
-                text_columns=["sentence", "raw_text", "text", "normalized_text"],
-                hf_token=hf_token,
-            ):
-                yield f"val_{idx:06d}", arr, txt
-                idx += 1
-
-    val_manifest = args.output_dir / "val" / "val_manifest.json"
-    val_count, val_hours = write_flat_split(
-        iter_val_samples(),
-        out_dir=args.output_dir / "val",
-        manifest_path=val_manifest,
-        keep_pnc=args.keep_pnc,
-        max_hours=2.0,
-    )
-    print(f"[OK] Validační sada: {val_count} vět ({val_hours:.2f} h) -> {val_manifest}")
 
     # 3. Nezávislý český benchmark FLEURS (test)
     print("\n--- Připravuji nezávislý testovací benchmark FLEURS cs_cz ---")

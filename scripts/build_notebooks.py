@@ -88,8 +88,9 @@ def build_notebook_01() -> dict:
 > Tento notebook **nepotřebuje GPU** – stáhne a zabalí česká trénovací data do komprimovaných FLAC `.tar` shardů na tvůj **2TB Google Drive**, natrénuje český SentencePiece BPE slovník, sestaví výchozí `.nemo` model a rovnou ho zkusí zkonvertovat do C99 enginu [`spelabs-ai/tstt`](https://github.com/spelabs-ai/tstt), než zapneš placenou GPU.
 
 ### Co si zvolit v nastavení níže:
-* **`MODE = "pilot"`** *(doporučeno na první pokus)*: ~100 hodin češtiny (~5 GB na Google Drive), příprava trvá ~20–35 min na CPU. Následný GPU trénink v Notebooku 02 zabere ~1,5–2 hodiny (~15–20 CCU z tvých 200).
-* **`MODE = "full"`** *(produkční kvalita)*: ~450–500 hodin vyváženého českého mixu (*Common Voice CS 2×* + *VoxPopuli* + *YodaLingua* + čistě filtrovaný *ParCzech4Speech*, celkem ~22 GB ve FLACu na Google Drive).
+* **`MODE = "pilot"`** *(rychlé ověření pipeline)*: ~100 hodin češtiny (*Common Voice CS* + *VoxPopuli* + *ParCzech4Speech*, ~6 GB na Google Drive).
+* **`MODE = "full"`** *(produkční kvalita)*: ~750 hodin unikátního českého audia (*Common Voice CS validated 2×* + *Common Voice CS other* + *VoxPopuli* + čistě filtrovaný *ParCzech4Speech*, celkem ~45 GB ve FLACu na Google Drive). Notebook se zastaví s chybou, pokud některý zdroj dodá výrazně méně hodin, než má.
+* **`RUN_TAG`**: přípona složek s daty a během na Google Drive. Změň ji, kdykoli chceš začít s čistými daty a čistým tréninkem (hotová data a checkpointy ve složkách se stejnou příponou se znovu použijí).
 * **`MODEL_VARIANT`**:
   * `parakeet-tdt_ctc-110m` – **doporučeno**: přesný 110M FastConformer-TDT model **včetně velkých písmen a české interpunkce** (~117 MB `.q8.tstt`).
   * `stt_en_conformer_ctc_small` – ultramalý 14M CTC model (~14 MB `.q8.tstt`, malá písmena bez interpunkce, ideální pro pomalé mobily a lehký WebAssembly).
@@ -104,9 +105,10 @@ import sys
 from pathlib import Path
 from google.colab import drive
 
-MODE = "pilot" #@param ["pilot", "full"]
+MODE = "full" #@param ["pilot", "full"]
 MODEL_VARIANT = "parakeet-tdt_ctc-110m" #@param ["parakeet-tdt_ctc-110m", "stt_en_conformer_ctc_small"]
 DRIVE_PROJECT_DIR = "/content/drive/MyDrive/tstt-cs" #@param {type:"string"}
+RUN_TAG = "v2" #@param {type:"string"}
 
 def run_checked(cmd: list[str]) -> None:
     \"\"\"Spustí podproces s živým streamováním výstupu do buňky a zastaví notebook při chybě.\"\"\"
@@ -141,8 +143,8 @@ drive.mount("/content/drive")
 
 KEEP_PNC = (MODEL_VARIANT == "parakeet-tdt_ctc-110m")
 PNC_TAG = "pnc" if KEEP_PNC else "lower"
-DATA_DIR = f"{DRIVE_PROJECT_DIR}/data_{MODE}_{PNC_TAG}"
-WORK_DIR = f"{DRIVE_PROJECT_DIR}/run_{MODE}_{MODEL_VARIANT}"
+DATA_DIR = f"{DRIVE_PROJECT_DIR}/data_{MODE}_{PNC_TAG}_{RUN_TAG}"
+WORK_DIR = f"{DRIVE_PROJECT_DIR}/run_{MODE}_{MODEL_VARIANT}_{RUN_TAG}"
 
 Path(DATA_DIR).mkdir(parents=True, exist_ok=True)
 Path(WORK_DIR).mkdir(parents=True, exist_ok=True)
@@ -222,25 +224,29 @@ def build_notebook_02() -> dict:
 
 > **Nastavení GPU v Colabu:**
 > V menu nahoře zvol **Runtime → Change runtime type → Hardware accelerator: `A100 GPU` nebo `L4 GPU`**.
-> * **L4 (24 GB VRAM)** spotřebovává jen ~3–4,5 CCU/hod (nejlepší poměr cena/výkon pro tvých 200 jednotek).
+> * **L4 (24 GB VRAM)** spotřebovává jen ~3–4,5 CCU/hod (nejlepší poměr cena/výkon).
 > * **A100 (40/80 GB VRAM)** spotřebovává ~8–13 CCU/hod, ale trénuje cca 2,5× rychleji.
 
 ### Odolnost proti odpojení Colabu (Auto-Resume)
 Skript každých **30 minut** ukládá `last.ckpt` přímo na tvůj Google Drive (a zároveň drží 2 nejlepší modely podle českého validačního WER). Pokud ti Colab v noci spadne nebo vyprší session, **stačí notebook znovu otevřít a kliknout na *Run all*** – trénink automaticky naváže od poslední uložené půlhodiny!
+
+### Délka tréninku
+Počet kroků se odvodí z množství připravených dat (`MAX_STEPS_OVERRIDE = 0`): 24 průchodů daty v režimu `pilot`, 15 v režimu `full`. Skript ho vypíše na začátku Fáze 2. Na konci změří WER na celé testovací sadě FLEURS pro int8 model i jeho float32 předlohu.
 """
         ),
         code_cell(
             """
-#@title 1. Nastavení běhu (stejné parametry jako v Notebooku 01) + připojení Google Drive
+#@title 1. Nastavení běhu (stejné parametry včetně RUN_TAG jako v Notebooku 01) + připojení Google Drive
 import os
 import subprocess
 import sys
 from pathlib import Path
 from google.colab import drive
 
-MODE = "pilot" #@param ["pilot", "full"]
+MODE = "full" #@param ["pilot", "full"]
 MODEL_VARIANT = "parakeet-tdt_ctc-110m" #@param ["parakeet-tdt_ctc-110m", "stt_en_conformer_ctc_small"]
 DRIVE_PROJECT_DIR = "/content/drive/MyDrive/tstt-cs" #@param {type:"string"}
+RUN_TAG = "v2" #@param {type:"string"}
 MAX_STEPS_OVERRIDE = 0 #@param {type:"integer"}
 CHECKPOINT_EVERY_MINUTES = 30 #@param {type:"integer"}
 EXPORT_ONLY = False #@param {type:"boolean"}
@@ -269,8 +275,8 @@ drive.mount("/content/drive")
 
 KEEP_PNC = (MODEL_VARIANT == "parakeet-tdt_ctc-110m")
 PNC_TAG = "pnc" if KEEP_PNC else "lower"
-DATA_DIR = f"{DRIVE_PROJECT_DIR}/data_{MODE}_{PNC_TAG}"
-WORK_DIR = f"{DRIVE_PROJECT_DIR}/run_{MODE}_{MODEL_VARIANT}"
+DATA_DIR = f"{DRIVE_PROJECT_DIR}/data_{MODE}_{PNC_TAG}_{RUN_TAG}"
+WORK_DIR = f"{DRIVE_PROJECT_DIR}/run_{MODE}_{MODEL_VARIANT}_{RUN_TAG}"
 Path("/content/scripts").mkdir(parents=True, exist_ok=True)
 
 assert Path(DATA_DIR, "DONE.json").exists(), (
